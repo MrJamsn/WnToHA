@@ -1,10 +1,12 @@
 {
   "domain": "wienernetze_smartmeter",
   "name": "Wiener Netze Smart Meter",
-  "version": "1.6.0",
+  "version": "1.7.0",
   "documentation": "https://github.com/MrJamsn/WnToHA",
   "issue_tracker": "https://github.com/MrJamsn/WnToHA/issues",
-  "codeowners": ["@MrJamsn"],
+  "codeowners": [
+    "@MrJamsn"
+  ],
   "config_flow": true,
   "iot_class": "cloud_polling"
 }
