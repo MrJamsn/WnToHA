@@ -67,9 +67,28 @@ async def async_setup_entry(
 
     async_add_entities(entities)
 
-    # Insert statistics after sensors are set up
+    # Insert statistics after sensors are set up ...
     for zp_nummer in coordinator.data:
         await async_insert_statistics(hass, coordinator, zp_nummer)
+
+    # ... and after every successful coordinator refresh. Previously statistics
+    # were only written once at startup, so nothing new reached the Energy
+    # Dashboard until the next HA restart.
+    @callback
+    def _on_coordinator_update() -> None:
+        if not coordinator.last_update_success or not coordinator.data:
+            return
+
+        async def _insert_all() -> None:
+            for zp in list(coordinator.data):
+                try:
+                    await async_insert_statistics(hass, coordinator, zp)
+                except Exception as exc:  # noqa: BLE001
+                    _LOGGER.error("Inserting statistics for %s failed: %s", zp, exc)
+
+        hass.async_create_task(_insert_all())
+
+    entry.async_on_unload(coordinator.async_add_listener(_on_coordinator_update))
 
 
 class WNSmartMeterSensor(CoordinatorEntity, SensorEntity):

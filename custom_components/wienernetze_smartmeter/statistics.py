@@ -1,6 +1,7 @@
 """Statistics insertion for Wiener Netze Smart Meter."""
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections import defaultdict
 from datetime import datetime, timedelta
@@ -28,6 +29,22 @@ _LOGGER = logging.getLogger(__name__)
 
 UNIT_KWH = "kWh"
 
+# Serialises incremental inserts (startup + every coordinator refresh) so two
+# runs never read the same last_sum and write overlapping rows.
+_INSERT_LOCK = asyncio.Lock()
+
+# If the last stored hour is older than this, the coordinator's short fetch
+# window does not cover the gap and the missing range is fetched explicitly.
+GAP_FETCH_THRESHOLD = timedelta(days=2)
+GAP_FETCH_CHUNK_DAYS = 90
+
+# HA 2025.11+ wants unit_class in StatisticMetaData (enforced from 2026.11)
+try:
+    from homeassistant.util.unit_conversion import EnergyConverter
+    _UNIT_CLASS = EnergyConverter.UNIT_CLASS
+except (ImportError, AttributeError):
+    _UNIT_CLASS = None
+
 # HA 2025+ requires mean_type instead of has_mean
 try:
     from homeassistant.components.recorder.statistics import StatisticMeanType
@@ -45,6 +62,8 @@ def _make_metadata(statistic_id: str, name: str) -> StatisticMetaData:
         statistic_id=statistic_id,
         unit_of_measurement=UNIT_KWH,
     )
+    if _UNIT_CLASS is not None:
+        kwargs["unit_class"] = _UNIT_CLASS
     if _MEAN_TYPE_NONE is not None:
         kwargs["mean_type"] = _MEAN_TYPE_NONE
     else:
@@ -55,6 +74,7 @@ def _make_metadata(statistic_id: str, name: str) -> StatisticMetaData:
 def _aggregate_to_hourly(messwerte: list) -> dict[datetime, float]:
     """Aggregate 15-min messwerte into hourly buckets (values in Wh)."""
     hourly_wh: dict[datetime, float] = defaultdict(float)
+    seen: set[datetime] = set()
     for m in messwerte:
         try:
             if m.get("qualitaet") not in ("VAL", "EST", None, ""):
@@ -66,6 +86,11 @@ def _aggregate_to_hourly(messwerte: list) -> dict[datetime, float]:
                 zeit_bis = datetime.fromisoformat(m["zeitBis"].replace("Z", "+00:00"))
                 zeit_von = zeit_bis - timedelta(minutes=15)
 
+            # Overlapping fetch windows deliver the same quarter hour twice
+            if zeit_von in seen:
+                continue
+            seen.add(zeit_von)
+
             hour_start = zeit_von.replace(minute=0, second=0, microsecond=0)
             hourly_wh[hour_start] += float(m["messwert"])
 
@@ -73,6 +98,21 @@ def _aggregate_to_hourly(messwerte: list) -> dict[datetime, float]:
             _LOGGER.warning("Error processing messwert %s: %s", m, exc)
 
     return hourly_wh
+
+
+def _complete_hours(messwerte: list) -> set[datetime]:
+    """Return hour starts for which all four quarter hours are present."""
+    counts: dict[datetime, set[datetime]] = defaultdict(set)
+    for m in messwerte:
+        try:
+            if "zeitVon" in m:
+                zeit_von = datetime.fromisoformat(m["zeitVon"].replace("Z", "+00:00"))
+            else:
+                zeit_von = datetime.fromisoformat(m["zeitBis"].replace("Z", "+00:00")) - timedelta(minutes=15)
+            counts[zeit_von.replace(minute=0, second=0, microsecond=0)].add(zeit_von)
+        except Exception:  # noqa: BLE001
+            continue
+    return {hour for hour, quarters in counts.items() if len(quarters) >= 4}
 
 
 async def async_insert_statistics(
@@ -87,21 +127,51 @@ async def async_insert_statistics(
 
     zaehlwerke = data[zp_nummer].get("zaehlwerke", {})
 
-    if OBIS_CONSUMPTION in zaehlwerke:
-        await _insert_zaehlwerk_statistics(
-            hass,
-            zaehlwerke[OBIS_CONSUMPTION]["messwerte"],
-            statistic_id=f"{STATISTIC_ID_CONSUMPTION}_{zp_nummer.lower()}",
-            name=f"Smart Meter Bezug {zp_nummer[-6:]}",
-        )
+    async with _INSERT_LOCK:
+        for obis, stat_prefix, label in (
+            (OBIS_CONSUMPTION, STATISTIC_ID_CONSUMPTION, "Bezug"),
+            (OBIS_FEEDIN, STATISTIC_ID_FEEDIN, "Einspeisung"),
+        ):
+            if obis not in zaehlwerke:
+                continue
+            await _insert_zaehlwerk_statistics(
+                hass,
+                zaehlwerke[obis]["messwerte"],
+                statistic_id=f"{stat_prefix}_{zp_nummer.lower()}",
+                name=f"Smart Meter {label} {zp_nummer[-6:]}",
+                client=coordinator.client,
+                zp_nummer=zp_nummer,
+                obis=obis,
+            )
 
-    if OBIS_FEEDIN in zaehlwerke:
-        await _insert_zaehlwerk_statistics(
-            hass,
-            zaehlwerke[OBIS_FEEDIN]["messwerte"],
-            statistic_id=f"{STATISTIC_ID_FEEDIN}_{zp_nummer.lower()}",
-            name=f"Smart Meter Einspeisung {zp_nummer[-6:]}",
+
+async def _fetch_messwerte(
+    hass: HomeAssistant,
+    client,
+    zp_nummer: str,
+    obis: str,
+    date_from,
+    date_to,
+) -> list:
+    """Fetch 15-min messwerte for one Zaehlpunkt/OBIS code, chunked."""
+    result: list = []
+    chunk_start = date_from
+    while chunk_start <= date_to:
+        chunk_end = min(chunk_start + timedelta(days=GAP_FETCH_CHUNK_DAYS), date_to)
+        von, bis = chunk_start.strftime("%Y-%m-%d"), chunk_end.strftime("%Y-%m-%d")
+        raw = await hass.async_add_executor_job(
+            lambda v=von, b=bis: client.get_quarter_hour_values(date_from=v, date_to=b)
         )
+        for zp_data in raw:
+            if zp_data.get("zaehlpunkt") != zp_nummer:
+                continue
+            for zaehlwerk in zp_data.get("zaehlwerke", []):
+                if zaehlwerk.get("obisCode") == obis:
+                    result.extend(zaehlwerk.get("messwerte", []))
+        if chunk_end == date_to:
+            break
+        chunk_start = chunk_end
+    return result
 
 
 async def _insert_zaehlwerk_statistics(
@@ -109,6 +179,9 @@ async def _insert_zaehlwerk_statistics(
     messwerte: list,
     statistic_id: str,
     name: str,
+    client=None,
+    zp_nummer: str | None = None,
+    obis: str | None = None,
 ) -> None:
     """Aggregate 15-min messwerte into hourly buckets and append new entries only.
 
@@ -132,14 +205,43 @@ async def _insert_zaehlwerk_statistics(
         last_dt    = dt_util.utc_from_timestamp(last_entry["start"])
         _LOGGER.debug("Last statistic for %s: sum=%.3f kWh at %s", statistic_id, last_sum, last_dt)
 
+    # The coordinator only fetches the last few days. If the last stored hour is
+    # older than that (HA was down, API outage, ...), fetch the gap explicitly
+    # so it is filled instead of being skipped forever.
+    if (
+        last_dt is not None
+        and client is not None
+        and zp_nummer is not None
+        and obis is not None
+        and dt_util.utcnow() - last_dt > GAP_FETCH_THRESHOLD
+    ):
+        tz = ZoneInfo(VIENNA_TZ)
+        gap_from = last_dt.astimezone(tz).date()
+        gap_to = datetime.now(tz).date()
+        _LOGGER.info("Filling statistics gap for %s from %s to %s", statistic_id, gap_from, gap_to)
+        try:
+            gap_messwerte = await _fetch_messwerte(hass, client, zp_nummer, obis, gap_from, gap_to)
+        except Exception as exc:  # noqa: BLE001
+            # Do not write anything newer than the gap: that would make the gap
+            # permanent. Retry on the next refresh instead.
+            _LOGGER.warning("Fetching gap for %s failed, retrying next refresh: %s", statistic_id, exc)
+            return
+        messwerte = gap_messwerte + list(messwerte)
+
     hourly_wh = _aggregate_to_hourly(messwerte)
 
     statistics: list[StatisticData] = []
     running_sum = last_sum
 
+    complete = _complete_hours(messwerte)
+
     for hour_start in sorted(hourly_wh.keys()):
         if last_dt and hour_start <= last_dt:
             continue
+        # Stop at the first incomplete hour: it would be skipped forever once
+        # written, because later runs only append hours after last_dt.
+        if hour_start not in complete:
+            break
 
         kwh_value = hourly_wh[hour_start] / 1000.0
         running_sum += kwh_value
